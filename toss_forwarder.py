@@ -1,5 +1,6 @@
 """Railway-safe Telegram toss forwarder (Telethon 1.x)."""
 import asyncio
+import hashlib
 import html
 import logging
 import os
@@ -9,10 +10,11 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-MAX_MSG_LEN = 100
-DEDUP_EXPIRY_SECS = 300
+VERSION = "result-only-v4"
+MAX_MSG_LEN = 250
+DEDUP_EXPIRY_SECS = 3600
 DEFAULT_POLL_SECS = 5.0
-POLL_MAX_AGE_SECS = 60
+POLL_MAX_AGE_SECS = 120
 POLL_BATCH = 50
 log = logging.getLogger('toss_forwarder')
 
@@ -25,7 +27,7 @@ _TAGS = re.compile(r'[\U000E0000-\U000E007F]')
 _NON_TEAM = re.compile(r'[^a-z0-9]')
 _TICK_END = re.compile(r'[✔✅✓☑][✔✅✓☑\ufe0f\s]*$')
 _RESULT_SUFFIX = re.compile(r'(?:\s+FIRST\b)?(?:\s*[✔✅✓☑]\ufe0f?)*', re.IGNORECASE)
-_LINK = re.compile(r'(?:https?://|tg://|www\.|(?:t|telegram)\.me/)', re.IGNORECASE)
+_LINK = re.compile(r'(?:https?://|tg://|www\.|(?:t|telegram)\.me/|(?<!\w)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|me|in|co|app|xyz|link)(?=\b|/)|(?<!\w)@[a-zA-Z0-9_]{3,})', re.IGNORECASE)
 
 
 def parse_toss(text: str, strict: bool = False):
@@ -55,8 +57,7 @@ def parse_toss(text: str, strict: bool = False):
     suffix = _RESULT_SUFFIX.match(normal, decision.end())
     clean = normal[:suffix.end()].rstrip()
     # Apply the existing length limit to the result, not the discarded promotion.
-    if (len(_TAGS.sub('', clean)) > MAX_MSG_LEN or _LINK.search(clean)
-            or re.search(r'(?<!\w)@[a-zA-Z0-9_]{3,}', clean)):
+    if len(_TAGS.sub('', clean)) > MAX_MSG_LEN or _LINK.search(clean):
         return None
     team = _NON_TEAM.sub('', normal[:phrase.start()].encode('ascii', 'ignore').decode().lower())
     if not team or (strict and not _TICK_END.search(clean)):
@@ -69,7 +70,7 @@ def is_toss_message(text: str) -> bool:
 
 
 class Dedup:
-    """Reserve during send; retain successful keys for five minutes only."""
+    """Reserve during send; retain successful message IDs for one hour."""
     def __init__(self, ttl=DEDUP_EXPIRY_SECS, clock=time.monotonic):
         self.ttl = ttl
         self.clock = clock
@@ -94,95 +95,127 @@ class Dedup:
             self.recent[key] = self.clock()
 
 
+def message_time(message):
+    date = getattr(message, 'edit_date', None) or getattr(message, 'date', None)
+    if date is not None and date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    return date
+
+
+def random_id_for(source_id, target_id, message_id):
+    # Stable per source message/destination; reuse on retries after uncertain RPCs.
+    data = f'{source_id}:{target_id}:{message_id}'.encode()
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), 'little', signed=True) or 1
+
+
+async def send_clean(client, target, text, random_id):
+    from telethon.tl.functions.messages import SendMessageRequest
+    from telethon.tl.types import MessageEntityBold
+    # Only a fresh text message. No copied entities, hidden URLs, reply, quote or media.
+    if _LINK.search(text) or not parse_toss(text):
+        raise ValueError('Outgoing text failed safety validation')
+    result = await client(SendMessageRequest(
+        peer=target, message=text, random_id=random_id, no_webpage=True,
+        entities=[MessageEntityBold(offset=0, length=len(text.encode('utf-16-le')) // 2)],
+    ))
+    for update in getattr(result, 'updates', ()):
+        if getattr(update, 'random_id', None) == random_id:
+            return getattr(update, 'id', None)
+    return getattr(result, 'id', None)
+
+
 class Forwarder:
-    def __init__(self, client, target, dedup, strict=False, auth_errors=()):
+    def __init__(self, client, target, dedup, strict=False, auth_errors=(),
+                 flood_error=(), duplicate_error=(), source_id=0, target_id=0,
+                 started=None, sender=send_clean):
         self.client = client
         self.target = target
         self.dedup = dedup
         self.strict = strict
         self.auth_errors = auth_errors
+        self.flood_error = flood_error
+        self.duplicate_error = duplicate_error
+        self.source_id = source_id
+        self.target_id = target_id
+        self.started = started or datetime.now(timezone.utc)
+        self.sender = sender
         self.auth_failure = False
+        self.retry_after = {}
+        self.flood_until = 0.0
 
     async def handle(self, event):
         await self.handle_message(event.message, 'live')
 
+    async def handle_edit(self, event):
+        await self.handle_message(event.message, 'edit')
+
     async def handle_message(self, message, origin):
         entered = time.perf_counter()
         received = datetime.now(timezone.utc)
+        published = message_time(message)
+        if published is None or published < self.started or (received - published).total_seconds() > POLL_MAX_AGE_SECS:
+            return
+        key = message.id  # source channel is fixed; different posts must not collide
+        now = time.monotonic()
+        # Bound failed-send retry state; preserve any active backoff.
+        for old_key, until in list(self.retry_after.items()):
+            if until < now - POLL_MAX_AGE_SECS:
+                self.retry_after.pop(old_key, None)
+        if now < max(self.flood_until, self.retry_after.get(key, 0)):
+            return
+        if key in self.dedup.pending:
+            return
         result = parse_toss(message.raw_text or '', self.strict)
         if result is None:
+            if origin != 'backup' and 'WON THE TOSS' in ' '.join((message.raw_text or '').upper().split()):
+                log.info('SKIP | via=%s | source_id=%s | result filter rejected', origin, key)
             return
-        key, formatted = result
-        if not self.dedup.reserve(key):
+        _, formatted = result
+        clean = html.unescape(formatted[3:-4])
+        # Last line of defense: validate the exact outgoing text independently of source entities.
+        if _LINK.search(clean) or not self.dedup.reserve(key):
             return
         success = False
         try:
-            age_ms = None
-            if message.date:
-                published = message.date
-                if published.tzinfo is None:
-                    published = published.replace(tzinfo=timezone.utc)
-                age_ms = (received - published).total_seconds() * 1000
             send_start = time.perf_counter()
             filter_ms = (send_start - entered) * 1000
-            await self.client.send_message(self.target, formatted, parse_mode='html', link_preview=False)
-            send_ms = (time.perf_counter() - send_start) * 1000
+            dest_id = await self.sender(self.client, self.target, clean,
+                                        random_id_for(self.source_id, self.target_id, key))
             success = True
-            log.info('SENT | via=%s | source_age_ms=%s | filter_ms=%.3f | send_ms=%.1f | handler_ms=%.1f | %s',
-                     origin, 'n/a' if age_ms is None else f'{age_ms:.0f}', filter_ms, send_ms,
-                     (time.perf_counter() - entered) * 1000, formatted)
+            log.info('SENT | version=%s | via=%s | source_id=%s | dest_id=%s | source_age_ms=%.0f | filter_ms=%.3f | send_ms=%.1f | %s',
+                     VERSION, origin, key, dest_id, (received - published).total_seconds()*1000,
+                     filter_ms, (time.perf_counter()-send_start)*1000, clean)
+        except self.duplicate_error:
+            success = True
+            log.info('CONFIRMED previously used random_id | source_id=%s', key)
         except self.auth_errors as exc:
             self.auth_failure = True
             log.error('Telegram authorization lost (%s). Generate a new session locally.', type(exc).__name__)
-            # Disconnect outside this handler: Telethon cancels handlers on disconnect.
             asyncio.create_task(self.client.disconnect())
+        except self.flood_error as exc:
+            self.flood_until = time.monotonic() + exc.seconds + 1
+            log.warning('SEND rate limited | source_id=%s | wait=%ss', key, exc.seconds)
         except Exception as exc:
-            # Telethon handles its own RPC retries and short flood waits. Do not
-            # blindly resend an ambiguous network failure (could duplicate a post).
-            log.error('Send failed for %s: %s', key, exc)
+            self.retry_after[key] = time.monotonic() + 5
+            log.warning('SEND failed | source_id=%s | %s | backup may retry with same random_id', key, type(exc).__name__)
         finally:
             self.dedup.finish(key, success)
-
-
-
-def message_age_seconds(message):
-    date = getattr(message, 'date', None)
-    if date is None:
-        return float('inf')
-    if date.tzinfo is None:
-        date = date.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - date).total_seconds()
+            if success:
+                self.retry_after.pop(key, None)
 
 
 class HistoryBackup:
-    """Independent history check; never replaces or blocks live event delivery."""
+    """Recheck overlapping recent history, including edits and failed sends."""
     def __init__(self, client, source, forwarder, interval):
         self.client = client
         self.source = source
         self.forwarder = forwarder
         self.interval = interval
-        self.cursor = None
 
     async def check(self):
-        if self.cursor is None:
-            latest = await self.client.get_messages(self.source, limit=1)
-            self.cursor = latest[0].id if latest else 0
-            return 0
-        # Oldest first, so a burst larger than a batch cannot skip messages.
-        messages = await self.client.get_messages(
-            self.source, min_id=self.cursor, reverse=True, limit=POLL_BATCH,
-            wait_time=0,
-        )
-        fresh = []
-        for message in messages:
-            if message.id <= self.cursor:
-                continue
-            self.cursor = message.id
-            if message_age_seconds(message) <= POLL_MAX_AGE_SECS:
-                fresh.append(message)
-        # Same handler + same reservation table as the live stream.
-        if fresh:
-            await asyncio.gather(*(self.forwarder.handle_message(m, 'backup') for m in fresh))
+        messages = await self.client.get_messages(self.source, limit=POLL_BATCH)
+        # Reverse Telegram's newest-first history; the live listener is independent.
+        await asyncio.gather(*(self.forwarder.handle_message(m, 'backup') for m in reversed(messages)))
         return len(messages)
 
     async def run(self, auth_errors, flood_error):
@@ -203,8 +236,7 @@ class HistoryBackup:
                 log.warning('Backup rate limited; waiting %.0fs; live listener remains enabled.', delay)
             except Exception as exc:
                 delay = min(max(self.interval, delay * 2), 60)
-                log.warning('Backup history check failed (%s); retry in %.0fs; live listener remains enabled.',
-                            type(exc).__name__, delay)
+                log.warning('Backup history check failed (%s); retry in %.0fs', type(exc).__name__, delay)
             await asyncio.sleep(delay)
 
 def channel_ref(value):
@@ -260,7 +292,7 @@ def config():
 
 
 async def main():
-    from telethon import TelegramClient, events, errors
+    from telethon import TelegramClient, events, errors, utils
     from telethon.sessions import StringSession
     auth_errors = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError)
     try:
@@ -275,12 +307,12 @@ async def main():
 
     dedup = Dedup()
     delay = 2
-    backup_cursor = None
+    started = datetime.now(timezone.utc).replace(microsecond=0)
     while True:
         client = TelegramClient(
             StringSession(session), api_id, api_hash,
             auto_reconnect=True, connection_retries=5, retry_delay=1,
-            sequential_updates=False, flood_sleep_threshold=60, catch_up=False,
+            sequential_updates=False, flood_sleep_threshold=0, catch_up=False,
         )
         backup_task = None
         backup = None
@@ -292,13 +324,15 @@ async def main():
                 log.critical('Session not authorized. Stop deployment and regenerate TELEGRAM_SESSION locally.')
                 return
             source, target = await resolve_channels(client, source_ref, target_ref)
-            forwarder = Forwarder(client, target, dedup, strict, auth_errors)
+            forwarder = Forwarder(client, target, dedup, strict, auth_errors,
+                                  errors.FloodWaitError, errors.RandomIdDuplicateError,
+                                  utils.get_peer_id(source), utils.get_peer_id(target), started)
             client.add_event_handler(forwarder.handle, events.NewMessage(chats=[source]))
+            client.add_event_handler(forwarder.handle_edit, events.MessageEdited(chats=[source]))
             if poll:
                 backup = HistoryBackup(client, source, forwarder, poll)
-                backup.cursor = backup_cursor
                 backup_task = asyncio.create_task(backup.run(auth_errors, errors.FloodWaitError))
-            log.info('READY | live updates | backup_poll=%ss | 5-minute dedup | strict_filter=%s', poll, strict)
+            log.info('READY | version=%s | live+edits | backup_poll=%ss | per-message dedup | strict_filter=%s', VERSION, poll, strict)
             delay = 2
             await client.run_until_disconnected()
             if forwarder.auth_failure:
@@ -319,7 +353,6 @@ async def main():
             if backup_task is not None:
                 backup_task.cancel()
                 await asyncio.gather(backup_task, return_exceptions=True)
-                backup_cursor = backup.cursor
             try:
                 await client.disconnect()
             except Exception as exc:
